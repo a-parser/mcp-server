@@ -1,0 +1,47 @@
+{
+  "name": "@a-parser/mcp-server",
+  "version": "1.0.0",
+  "description": "Official MCP (Model Context Protocol) stdio-to-HTTP bridge for A-Parser (/mcp, 41 tools)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "a-parser-mcp": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "server.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "keywords": [
+    "a-parser",
+    "aparser",
+    "mcp",
+    "model-context-protocol",
+    "scraper",
+    "ai-agent",
+    "claude"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a-parser/mcp-server.git"
+  },
+  "homepage": "https://a-parser.com/docs/en/api/mcp",
+  "bugs": {
+    "url": "https://github.com/a-parser/mcp-server/issues"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

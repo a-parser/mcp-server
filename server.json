@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.a-parser/a-parser-mcp",
+  "description": "Connect AI agents to A-Parser (/mcp, 41 tools): run queries, manage tasks, presets, proxies, scheduler, files, templates, and JS/TS parsers.",
+  "repository": {
+    "url": "https://github.com/a-parser/mcp-server",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@a-parser/mcp-server",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "APARSER_URL",
+          "description": "A-Parser base URL or /mcp endpoint (e.g. http://127.0.0.1:9091/mcp)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "APARSER_PASSWORD",
+          "description": "A-Parser password (Enterprise license required)",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
