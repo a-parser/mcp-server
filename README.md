@@ -37,6 +37,13 @@ Every tool carries standard MCP `readOnlyHint` / `destructiveHint` annotations a
 - **Read-only (21):** `aparser_server_info`, `aparser_config_get`, `aparser_parsers_list`, `aparser_parsers_info`, `aparser_parsers_list_files`, `aparser_parsers_read_file`, `aparser_requests_run`, `aparser_requests_batch`, `aparser_parser_test_state`, `aparser_templates_test`, `aparser_templates_read_tools`, `aparser_tasks_list`, `aparser_tasks_get`, `aparser_tasks_results`, `aparser_tasks_logs`, `aparser_presets_list`, `aparser_presets_get`, `aparser_proxies_list`, `aparser_proxies_checkers`, `aparser_scheduler_list`, `aparser_files_list`.
 - **Write / Destructive (20):** `aparser_server_restart`, `aparser_config_update`, `aparser_parser_test_start`, `aparser_parser_test_stop`, `aparser_tasks_create`, `aparser_tasks_update`, `aparser_tasks_control`, `aparser_tasks_clear_completed`, `aparser_tasks_delete_results`, `aparser_presets_set`, `aparser_presets_delete`, `aparser_proxies_checker_control`, `aparser_proxies_checker_preset`, `aparser_scheduler_upsert`, `aparser_scheduler_delete`, `aparser_files_write_query`, plus 4 JS-editor write tools (`aparser_parsers_write_file`, `aparser_parsers_create`, `aparser_parsers_delete`, `aparser_templates_write_tools` — automatically enabled only when `canEditJS = true`).
 
+## Timeouts & Cancellation
+
+- **No default timeout:** By default, both this bridge (`--timeout 0`) and A-Parser's `/mcp` / `/API/v2` synchronous request endpoints (`aparser_requests_run`, `aparser_requests_batch`) have **no timeout**, so long-running scrapes and multi-URL batches complete cleanly without a 120s cutoff.
+- **Per-request timeout (seconds):** Pass optional `timeout` (in seconds, e.g. `"timeout": 30`; `0` or omitted = no timeout) directly in `aparser_requests_run` or `aparser_requests_batch` arguments.
+- **Bridge HTTP timeout (milliseconds):** Optionally enforce a client-side bridge timeout via `--timeout <ms>` or `APARSER_TIMEOUT_MS` (`0` = disabled, default).
+- **End-to-end cancellation:** On timeout, MCP `notifications/cancelled`, or client disconnect, the bridge aborts the in-flight HTTP request immediately, closing the connection so A-Parser cancels the upstream request.
+
 ## Built-in Proxy Checker & Proxy Plans
 
 AI agents can inspect and manage A-Parser's live HTTP/HTTPS/SOCKS proxy checkers (`aparser_proxies_list`, `aparser_proxies_checkers`, `aparser_proxies_checker_control` — [Proxy Checker docs](https://a-parser.com/docs/en/guides/proxy-checkers)).

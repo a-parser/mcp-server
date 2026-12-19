@@ -179,3 +179,86 @@ test('forwardJsonRpcMessage maps 401 AUTH_REQUIRED and 403 LICENSE_REQUIRED / JS
     }
   );
 });
+
+test('parseCliArgs defaults timeoutMs to 0 (no timeout) and accepts explicit 0 or positive ms', () => {
+  assert.equal(parseCliArgs([], {}).timeoutMs, 0);
+  assert.equal(parseCliArgs(['--timeout', '0'], { APARSER_TIMEOUT_MS: '5000' }).timeoutMs, 0);
+  assert.equal(parseCliArgs(['--timeout=7500'], {}).timeoutMs, 7500);
+  assert.equal(parseCliArgs([], { APARSER_TIMEOUT_MS: '0' }).timeoutMs, 0);
+});
+
+test('forwardJsonRpcMessage aborts upstream TCP socket on timeoutMs and returns REQUEST_TIMEOUT', async () => {
+  let serverSocketClosed = false;
+  await withMockMcpServer(
+    (req, res) => {
+      res.on('close', () => {
+        if (!res.writableEnded) serverSocketClosed = true;
+      });
+      // Intentionally hold open until client aborts
+    },
+    async (baseUrl) => {
+      const t0 = Date.now();
+      const responses = await forwardJsonRpcMessage(
+        {
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: { name: 'aparser_requests_batch', arguments: {} },
+        },
+        { url: baseUrl, password: 'pw', timeoutMs: 120 }
+      );
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 2000, `expected quick abort, took ${elapsed}ms`);
+      assert.equal(responses.length, 1);
+      assert.equal(responses[0].id, 42);
+      assert.equal(responses[0].error.data.code, 'REQUEST_TIMEOUT');
+      assert.match(responses[0].error.message, /timed out after 120ms/i);
+      for (let i = 0; i < 40 && !serverSocketClosed; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(serverSocketClosed, true, 'upstream HTTP socket must close on timeout');
+    }
+  );
+});
+
+test('startStdioBridge aborts in-flight HTTP request immediately on MCP notifications/cancelled', async () => {
+  let serverStarted = false;
+  let serverSocketClosed = false;
+  await withMockMcpServer(
+    (_req, res) => {
+      serverStarted = true;
+      res.on('close', () => {
+        if (!res.writableEnded) serverSocketClosed = true;
+      });
+      // Hold request open until cancelled
+    },
+    async (baseUrl) => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const lines = [];
+      output.setEncoding('utf8');
+      output.on('data', (chunk) => {
+        for (const l of chunk.split('\n')) {
+          if (l.trim()) lines.push(JSON.parse(l));
+        }
+      });
+
+      const done = startStdioBridge({ url: baseUrl, password: 'pw' }, { input, output });
+      input.write('{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"aparser_requests_run","arguments":{}}}\n');
+      for (let i = 0; i < 40 && !serverStarted; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(serverStarted, true);
+
+      input.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"user abort"}}\n');
+      for (let i = 0; i < 40 && !serverSocketClosed; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(serverSocketClosed, true, 'upstream HTTP socket must close on notifications/cancelled');
+
+      input.end();
+      await done;
+      assert.equal(lines.length, 0, 'cancelled MCP request must not emit a response');
+    }
+  );
+});

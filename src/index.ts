@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import type { Readable, Writable } from 'node:stream';
 
 export interface McpBridgeOptions {
@@ -7,8 +9,10 @@ export interface McpBridgeOptions {
   password: string;
   /** Header used to pass the A-Parser password. Default: 'bearer'. */
   authHeader?: 'bearer' | 'x-api-key';
-  /** Per-request HTTP timeout in milliseconds. Default: 120000. */
+  /** Per-request HTTP timeout in milliseconds. 0 or omitted = no timeout (default: 0). */
   timeoutMs?: number;
+  /** Optional external AbortSignal (e.g. MCP cancellation / extra.signal). */
+  signal?: AbortSignal;
   /** Optional custom fetch implementation (useful for tests). */
   fetchImpl?: typeof fetch;
 }
@@ -116,6 +120,67 @@ function makeErrorResponse(
   };
 }
 
+interface RawHttpResponse {
+  status: number;
+  ok: boolean;
+  contentType: string;
+  bodyText: string;
+}
+
+/**
+ * Send POST via Node's native http/https with no implicit headersTimeout/bodyTimeout
+ * (Node's global fetch/undici caps headersTimeout at 300s by default), while still
+ * supporting immediate TCP teardown via AbortSignal.
+ */
+function postViaNodeHttp(
+  endpoint: string,
+  headers: Record<string, string>,
+  payload: string,
+  signal: AbortSignal
+): Promise<RawHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(endpoint);
+    const transport = parsedUrl.protocol === 'https:' ? https : http;
+    const bodyBuf = Buffer.from(payload, 'utf8');
+
+    const req = transport.request(
+      parsedUrl,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': String(bodyBuf.length),
+        },
+        timeout: 0,
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.on('error', reject);
+        res.on('end', () => {
+          const status = res.statusCode ?? 0;
+          const rawCt = res.headers['content-type'];
+          const contentType = Array.isArray(rawCt) ? rawCt.join(', ') : (rawCt ?? '');
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            contentType,
+            bodyText: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+
+    req.setTimeout(0);
+    req.on('error', reject);
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
 /**
  * Forward a single JSON-RPC 2.0 message to A-Parser `/mcp`.
  */
@@ -124,8 +189,8 @@ export async function forwardJsonRpcMessage(
   options: McpBridgeOptions
 ): Promise<JsonRpcResponse[]> {
   const endpoint = resolveMcpEndpoint(options.url);
-  const fetchFn = options.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = options.timeoutMs ?? 120_000;
+  const rawTimeout = options.timeoutMs ?? 0;
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 0;
   const hasId = message.id !== undefined;
   const responseId = message.id ?? null;
 
@@ -142,20 +207,63 @@ export async function forwardJsonRpcMessage(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  let externallyCancelled = false;
+  const externalSignal = options.signal;
 
-  let res: Response;
-  try {
-    res = await fetchFn(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(message),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    clearTimeout(timer);
-    if (!hasId) {
+  const onExternalAbort = () => {
+    externallyCancelled = true;
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
       return [];
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+        }, timeoutMs)
+      : undefined;
+
+  let res: RawHttpResponse;
+  try {
+    const payload = JSON.stringify(message);
+    if (options.fetchImpl) {
+      const fetchRes = await options.fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: controller.signal,
+      });
+      const contentType = fetchRes.headers.get('content-type') ?? '';
+      const bodyText = await fetchRes.text();
+      res = {
+        status: fetchRes.status,
+        ok: fetchRes.ok,
+        contentType,
+        bodyText,
+      };
+    } else {
+      res = await postViaNodeHttp(endpoint, headers, payload, controller.signal);
+    }
+  } catch (err) {
+    if (externallyCancelled || !hasId) {
+      return [];
+    }
+    if (timedOut) {
+      return [
+        makeErrorResponse(
+          responseId,
+          -32000,
+          `A-Parser MCP request timed out after ${timeoutMs}ms`,
+          { code: 'REQUEST_TIMEOUT', timeoutMs }
+        ),
+      ];
     }
     const detail = err instanceof Error ? err.message : String(err);
     return [
@@ -165,15 +273,20 @@ export async function forwardJsonRpcMessage(
         `Failed to reach A-Parser MCP endpoint (${endpoint}): ${detail}`
       ),
     ];
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
-  clearTimeout(timer);
 
   if (res.status === 202 || res.status === 204) {
     return [];
   }
 
-  const contentType = res.headers.get('content-type') ?? '';
-  const bodyText = await res.text();
+  const { contentType, bodyText } = res;
 
   if (!res.ok) {
     if (!hasId) {
@@ -249,6 +362,7 @@ export function startStdioBridge(
   return new Promise((resolve) => {
     let buffer = '';
     const pending = new Set<Promise<void>>();
+    const inFlight = new Map<string | number, AbortController>();
 
     const writeResponse = (resp: JsonRpcResponse) => {
       streams.output.write(`${JSON.stringify(resp)}\n`);
@@ -271,17 +385,54 @@ export function startStdioBridge(
 
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
-        const job = forwardJsonRpcMessage(item, options)
+        if (item.method === 'notifications/cancelled') {
+          const cancelParams =
+            item.params && typeof item.params === 'object'
+              ? (item.params as { requestId?: string | number })
+              : undefined;
+          const requestId = cancelParams?.requestId;
+          if (requestId !== undefined) {
+            const active = inFlight.get(requestId);
+            if (active) {
+              inFlight.delete(requestId);
+              active.abort(new Error('Cancelled by MCP client'));
+            }
+          }
+          continue;
+        }
+
+        const requestId =
+          item.id !== undefined && item.id !== null ? item.id : undefined;
+        const reqController = new AbortController();
+        if (requestId !== undefined) {
+          inFlight.set(requestId, reqController);
+        }
+
+        const job = forwardJsonRpcMessage(item, {
+          ...options,
+          signal: reqController.signal,
+        })
           .then((responses) => {
+            if (reqController.signal.aborted) {
+              return;
+            }
             for (const resp of responses) {
               writeResponse(resp);
             }
           })
           .catch((err) => {
+            if (reqController.signal.aborted) {
+              return;
+            }
             const detail = err instanceof Error ? err.message : String(err);
             streams.stderr?.write(`[a-parser-mcp] unexpected error: ${detail}\n`);
             if (item.id !== undefined) {
               writeResponse(makeErrorResponse(item.id, -32603, detail));
+            }
+          })
+          .finally(() => {
+            if (requestId !== undefined && inFlight.get(requestId) === reqController) {
+              inFlight.delete(requestId);
             }
           });
         pending.add(job);
@@ -289,6 +440,14 @@ export function startStdioBridge(
       }
     };
 
+    const abortAllInFlight = () => {
+      for (const controller of inFlight.values()) {
+        controller.abort(new Error('Stdio stream closed'));
+      }
+      inFlight.clear();
+    };
+
+    let endedGracefully = false;
     streams.input.setEncoding('utf8');
     streams.input.on('data', (chunk: string) => {
       buffer += chunk;
@@ -302,10 +461,18 @@ export function startStdioBridge(
     });
 
     streams.input.on('end', () => {
+      endedGracefully = true;
       if (buffer.trim()) {
         handleLine(buffer);
       }
       void Promise.allSettled([...pending]).then(() => resolve());
+    });
+
+    streams.input.on('close', () => {
+      if (!endedGracefully) {
+        abortAllInFlight();
+        void Promise.allSettled([...pending]).then(() => resolve());
+      }
     });
   });
 }

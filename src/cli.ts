@@ -17,7 +17,11 @@ export function parseCliArgs(
   let password = env.APARSER_PASSWORD ?? '';
   let authHeader: 'bearer' | 'x-api-key' =
     env.APARSER_AUTH_HEADER?.toLowerCase() === 'x-api-key' ? 'x-api-key' : 'bearer';
-  let timeoutMs = Number(env.APARSER_TIMEOUT_MS ?? 120_000) || 120_000;
+  const envTimeout =
+    env.APARSER_TIMEOUT_MS !== undefined && env.APARSER_TIMEOUT_MS.trim() !== ''
+      ? Number(env.APARSER_TIMEOUT_MS)
+      : 0;
+  let timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 0 ? envTimeout : 0;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -37,7 +41,12 @@ export function parseCliArgs(
       authHeader = val === 'x-api-key' ? 'x-api-key' : 'bearer';
     } else if (arg === '--timeout' && argv[i + 1]) {
       const parsed = Number(argv[++i]);
-      if (Number.isFinite(parsed) && parsed > 0) {
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        timeoutMs = parsed;
+      }
+    } else if (arg?.startsWith('--timeout=')) {
+      const parsed = Number(arg.slice(10));
+      if (Number.isFinite(parsed) && parsed >= 0) {
         timeoutMs = parsed;
       }
     }
@@ -61,7 +70,7 @@ Options:
   --url <url>               A-Parser base URL or /mcp endpoint (env: APARSER_URL)
   --password <password>     A-Parser password (env: APARSER_PASSWORD)
   --auth-header <mode>      bearer (default) or x-api-key (env: APARSER_AUTH_HEADER)
-  --timeout <ms>            Request timeout in ms, default 120000 (env: APARSER_TIMEOUT_MS)
+  --timeout <ms>            Request timeout in ms, 0 = no timeout, default 0 (env: APARSER_TIMEOUT_MS)
   -h, --help                Show this help
 
 Docs: https://a-parser.com/docs/en/api/mcp
